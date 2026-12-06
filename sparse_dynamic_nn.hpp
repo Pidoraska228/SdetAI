@@ -38,6 +38,11 @@ constexpr size_t CACHE_LINE = 64;
 // группы (IO_DIM чисел) -> линейная проекция в логиты по словарю.
 constexpr size_t IO_NEURONS = 64;
 constexpr size_t IO_DIM = IO_NEURONS * STATE_DIM; // 256
+// Признаки для выходной проекции = [выход сети (IO_DIM) | эмбеддинг входного
+// токена (IO_DIM)]. Вторая половина — "skip-связь": прямой путь токен -> логиты
+// (как остаточная связь), гарантирует хотя бы биграммный уровень, даже если
+// сигнал через разреженную сеть искажается.
+constexpr size_t HEAD_DIM = 2 * IO_DIM; // 512
 
 struct alignas(CACHE_LINE) NeuronState {
     float h[STATE_DIM];
@@ -73,7 +78,17 @@ struct alignas(CACHE_LINE) GroupState {
     
     std::vector<uint32_t> row_ptr;
     std::vector<uint32_t> col_idx;
+    // "weights" и "conn_source" нужны только при построении (порядок по
+    // источнику); после init_sparse_connectivity они освобождаются. Живые
+    // веса хранятся в порядке ПО ПОЛУЧАТЕЛЮ — rev_w/rev_src (см. ниже).
     std::vector<float> weights;
+    // Живые веса и источники в порядке по получателю (CSR по target):
+    // для получателя j связи лежат подряд в [reverse_row_ptr[j], reverse_row_ptr[j+1]).
+    // Forward собирает вход получателя "gather"-ом из этого массива (без
+    // записи в случайные места, без буферов потоков и редукции), backward
+    // читает те же куски подряд. grad_w/m_w/v_w индексируются так же.
+    std::vector<float> rev_w;
+    std::vector<uint32_t> rev_src;
 
     // --- Кудит-архитектура (заменяет прежнюю projection_matrix 4x4) ---
     //
@@ -221,6 +236,17 @@ struct alignas(CACHE_LINE) GroupState {
                 reverse_conn_idx[cursor[t]++] = static_cast<uint32_t>(c);
             }
         }
+
+        // Живая копия по порядку получателя: источник и вес каждой связи.
+        rev_src.resize(nnz);
+        rev_w.resize(nnz);
+        for (size_t k = 0; k < nnz; ++k) {
+            const uint32_t c = reverse_conn_idx[k];
+            rev_src[k] = conn_source[c];
+            rev_w[k] = weights[c];
+        }
+        std::vector<float>().swap(weights);
+        std::vector<uint32_t>().swap(conn_source);
     }
     
     float* input_state(size_t i) noexcept { return &state_buffer_a[i * STATE_DIM]; }
@@ -276,6 +302,20 @@ public:
     size_t vocab_size() const noexcept { return vocab_size_; }
     void reset_state();
 
+    // Цикл "размышления": сколько раз сеть прогоняется по кольцу групп на
+    // ОДИН токен (1 = как раньше). Эмбеддинг токена подаётся на вход перед
+    // каждым кругом. Стоимость растёт в k раз. Значение сохраняется в
+    // чекпоинте, чтобы чат/инференс считали так же, как обучение.
+    void set_think_steps(uint32_t n) noexcept { think_steps_ = n < 1 ? 1 : n; }
+    uint32_t think_steps() const noexcept { return think_steps_; }
+    // Глубокий backward (по всей сети) — самая дорогая часть шага. Делать его
+    // на каждом n-м токене вместо каждого экономит время; голова и эмбеддинг
+    // (skip-путь) обучаются на каждом токене в любом случае. 1 = на каждом.
+    void set_backward_every(uint32_t n) noexcept { backward_every_ = n < 1 ? 1 : n; }
+    // Skip-связь токен -> логиты (включена по умолчанию; выключается только
+    // для A/B-экспериментов).
+    void set_skip_enabled(bool on) noexcept { use_skip_ = on; }
+
     // Один шаг обучения: forward + cross-entropy + backward. Градиенты
     // НАКАПЛИВАЮТСЯ; веса меняет optimizer_step() (вызывать раз в батч).
     TrainStepResult train_step(int32_t input_token, int32_t target_token);
@@ -317,7 +357,7 @@ private:
     // --- Параметры токенного ввода/вывода ---
     size_t vocab_size_ = 5000;
     std::vector<float> emb_;       // [vocab][IO_DIM]
-    std::vector<float> head_w_;    // [vocab][IO_DIM]
+    std::vector<float> head_w_;    // [vocab][HEAD_DIM]
     std::vector<float> head_b_;    // [vocab]
     // AdamW-состояние (лениво, см. ensure_training_buffers)
     std::vector<float> g_emb_, m_emb_, v_emb_;
@@ -325,9 +365,13 @@ private:
     std::vector<float> g_head_b_, m_head_b_, v_head_b_;
     bool training_ready_ = false;
     uint64_t opt_step_ = 0;
+    uint32_t think_steps_ = 1;
+    bool use_skip_ = true;
+    uint32_t backward_every_ = 1;
+    uint64_t bw_counter_ = 0;
     size_t pending_tokens_ = 0;
 
-    std::vector<float> feat_;      // [IO_DIM] выходные признаки текущего токена
+    std::vector<float> feat_;      // [HEAD_DIM] признаки текущего токена: [выход сети | эмбеддинг]
     std::vector<float> logits_;    // [vocab]
     std::vector<float> probs_;     // [vocab]
 
