@@ -113,28 +113,19 @@ void SparseDynamicNetwork::process_group(GroupState& current, GroupState& next) 
     // тех же данных застревала на loss~6.1 почти сразу, кудит-версия
     // дошла до loss~0.05-0.15. Стабильность здесь встроена в саму
     // математику (нормировка), а не приклеена сверху через clamp.
+    //
+    // Два прохода (оба параллельные и без блокировок):
+    //   A. каждый нейрон группы обновляет своё состояние;
+    //   B. каждый нейрон СЛЕДУЮЩЕЙ группы собирает свой вход ("gather") из
+    //      выходов этой группы по связям, лежащим подряд (rev_src/rev_w).
+    // Раньше вместо B был "scatter": запись в случайные места буфера
+    // получателей через отдельный буфер на поток + редукцию. Gather примерно
+    // вдвое быстрее на проходе по связям и даёт один и тот же результат при
+    // любом числе потоков (порядок суммирования фиксирован).
 
     const float* __restrict input_buf = current.state_buffer_a.data();
     float* __restrict output_buf = current.state_buffer_b.data();
     float* __restrict next_input_buf = next.state_buffer_a.data();
-    const size_t next_buf_size = next.count * STATE_DIM;
-
-    std::fill(next_input_buf, next_input_buf + next_buf_size, 0.0f);
-
-#ifdef _OPENMP
-    const int num_threads = omp_get_max_threads();
-#else
-    const int num_threads = 1;
-#endif
-    if (thread_scratch_buffers_.size() < static_cast<size_t>(num_threads)) {
-        thread_scratch_buffers_.resize(num_threads);
-    }
-    for (int t = 0; t < num_threads; ++t) {
-        if (thread_scratch_buffers_[t].size() < next_buf_size) {
-            thread_scratch_buffers_[t].resize(next_buf_size);
-        }
-        std::fill(thread_scratch_buffers_[t].begin(), thread_scratch_buffers_[t].begin() + next_buf_size, 0.0f);
-    }
 
     current.active_this_step.resize(current.count);
     std::iota(current.active_this_step.begin(), current.active_this_step.end(), 0u);
@@ -151,14 +142,10 @@ void SparseDynamicNetwork::process_group(GroupState& current, GroupState& next) 
 
     constexpr float INPUT_MIX = 0.5f; // баланс между памятью (ns.h) и новым сигналом
 
+    // --- Проход A: обновление состояний нейронов ---
     #pragma omp parallel for schedule(static)
     for (long long ii = 0; ii < static_cast<long long>(current.count); ++ii) {
         const size_t i = static_cast<size_t>(ii);
-#ifdef _OPENMP
-        float* __restrict local_next = thread_scratch_buffers_[omp_get_thread_num()].data();
-#else
-        float* __restrict local_next = thread_scratch_buffers_[0].data();
-#endif
         NeuronState& ns = current.neurons[i];
         const float* neuron_input = &input_buf[i * STATE_DIM];
         float* neuron_output = &output_buf[i * STATE_DIM];
@@ -194,26 +181,20 @@ void SparseDynamicNetwork::process_group(GroupState& current, GroupState& next) 
 
         ns.active_step = static_cast<uint16_t>(global_step_);
         ns.flags |= 0x1;
-
-        // ---- SPARSE PROJECTION TO NEXT GROUP ----
-        __m128 vout = _mm_loadu_ps(v);
-        for (uint32_t c = current.row_ptr[i]; c < current.row_ptr[i + 1]; ++c) {
-            uint32_t target = current.col_idx[c];
-            float weight = current.weights[c];
-            float* target_input = &local_next[target * STATE_DIM];
-
-            __m128 vw = _mm_set1_ps(weight);
-            __m128 vtarget = _mm_loadu_ps(target_input);
-            vtarget = _mm_fmadd_ps(vout, vw, vtarget);
-            _mm_storeu_ps(target_input, vtarget);
-        }
     }
 
-    for (int t = 0; t < num_threads; ++t) {
-        const float* __restrict local_next = thread_scratch_buffers_[t].data();
-        for (size_t j = 0; j < next_buf_size; ++j) {
-            next_input_buf[j] += local_next[j];
+    // --- Проход B: сбор входа следующей группы (gather) ---
+    const uint32_t* __restrict rrow = current.reverse_row_ptr.data();
+    const uint32_t* __restrict rsrc = current.rev_src.data();
+    const float* __restrict rw = current.rev_w.data();
+    #pragma omp parallel for schedule(static)
+    for (long long jj = 0; jj < static_cast<long long>(next.count); ++jj) {
+        __m128 acc = _mm_setzero_ps();
+        for (uint32_t k = rrow[jj]; k < rrow[jj + 1]; ++k) {
+            acc = _mm_fmadd_ps(_mm_loadu_ps(output_buf + static_cast<size_t>(rsrc[k]) * STATE_DIM),
+                               _mm_set1_ps(rw[k]), acc);
         }
+        _mm_storeu_ps(next_input_buf + static_cast<size_t>(jj) * STATE_DIM, acc);
     }
 }
 
@@ -245,16 +226,20 @@ static_assert(IO_NEURONS <= ACTIVE_NEURONS, "IO_NEURONS must fit into a group");
 
 void SparseDynamicNetwork::init_token_io() {
     emb_.assign(vocab_size_ * IO_DIM, 0.0f);
-    head_w_.assign(vocab_size_ * IO_DIM, 0.0f);
+    head_w_.assign(vocab_size_ * HEAD_DIM, 0.0f);
     head_b_.assign(vocab_size_, 0.0f);
 
     std::mt19937 rng(20240601u);
     std::normal_distribution<float> emb_dist(0.0f, 0.5f);    // норма 4-вектора ~ 1
     std::normal_distribution<float> head_dist(0.0f, 0.02f);  // стартовые логиты ~ N(0, 0.16)
     for (auto& x : emb_) x = emb_dist(rng);
-    for (auto& x : head_w_) x = head_dist(rng);
+    // Первая половина строки (выход сети) — малый шум; вторая (skip-связь
+    // от эмбеддинга) стартует с нуля: сеть начинает с прежнего поведения.
+    for (size_t v = 0; v < vocab_size_; ++v) {
+        for (size_t k = 0; k < IO_DIM; ++k) head_w_[v * HEAD_DIM + k] = head_dist(rng);
+    }
 
-    feat_.assign(IO_DIM, 0.0f);
+    feat_.assign(HEAD_DIM, 0.0f);
     logits_.assign(vocab_size_, 0.0f);
     probs_.assign(vocab_size_, 1.0f / static_cast<float>(vocab_size_));
 }
@@ -269,7 +254,7 @@ void SparseDynamicNetwork::ensure_training_buffers() {
     init3(g_emb_, m_emb_, v_emb_, emb_.size());
     init3(g_head_w_, m_head_w_, v_head_w_, head_w_.size());
     init3(g_head_b_, m_head_b_, v_head_b_, head_b_.size());
-    for (auto& g : groups_) init3(g.grad_w, g.m_w, g.v_w, g.weights.size());
+    for (auto& g : groups_) init3(g.grad_w, g.m_w, g.v_w, g.rev_w.size());
     training_ready_ = true;
 }
 
@@ -288,26 +273,35 @@ void SparseDynamicNetwork::reset_state() {
 void SparseDynamicNetwork::forward_token(int32_t token) {
     const size_t t = (token < 0 || static_cast<size_t>(token) >= vocab_size_)
                          ? 0 : static_cast<size_t>(token);
+    const float* e = &emb_[t * IO_DIM];
 
     // Вход: эмбеддинг ДОБАВЛЯЕТСЯ к тому, что в группу 0 уже пришло по
     // кольцу от последней группы (рекуррентность), а не затирает его.
-    float* in = groups_[0].state_buffer_a.data();
-    const float* e = &emb_[t * IO_DIM];
-    for (size_t k = 0; k < IO_DIM; ++k) in[k] += e[k];
-
-    run_cycle(1);
+    // При think_steps > 1 сеть делает несколько кругов на токен, и
+    // эмбеддинг подаётся заново перед каждым кругом (иначе к 2-му кругу
+    // сигнал токена бы уже "растворился").
+    for (uint32_t c = 0; c < think_steps_; ++c) {
+        float* in = groups_[0].state_buffer_a.data();
+        for (size_t k = 0; k < IO_DIM; ++k) in[k] += e[k];
+        run_cycle(1);
+    }
 
     const GroupState& last = groups_[NUM_GROUPS - 1];
     std::copy(last.state_buffer_b.begin(), last.state_buffer_b.begin() + IO_DIM, feat_.begin());
+    if (use_skip_) {
+        std::copy(e, e + IO_DIM, feat_.begin() + IO_DIM);
+    } else {
+        std::fill(feat_.begin() + IO_DIM, feat_.end(), 0.0f);
+    }
 
-    // Логиты: logits[v] = b[v] + <W[v], feat>
+    // Логиты: logits[v] = b[v] + <W[v], [выход | эмбеддинг]>
     const float* f = feat_.data();
     const long long V = static_cast<long long>(vocab_size_);
     #pragma omp parallel for schedule(static) if(V >= 2048)
     for (long long v = 0; v < V; ++v) {
-        const float* w = &head_w_[static_cast<size_t>(v) * IO_DIM];
+        const float* w = &head_w_[static_cast<size_t>(v) * HEAD_DIM];
         __m256 acc = _mm256_setzero_ps();
-        for (size_t k = 0; k < IO_DIM; k += 8) {
+        for (size_t k = 0; k < HEAD_DIM; k += 8) {
             acc = _mm256_fmadd_ps(_mm256_loadu_ps(w + k), _mm256_loadu_ps(f + k), acc);
         }
         alignas(32) float lanes[8];
@@ -342,21 +336,33 @@ TrainStepResult SparseDynamicNetwork::train_step(int32_t input_token, int32_t ta
         std::max_element(logits_.begin(), logits_.end()) - logits_.begin());
 
     // Backward через выходную проекцию: dL/dlogit[v] = p[v] - 1[v==target]
-    float grad_feat[IO_DIM];
-    std::fill(grad_feat, grad_feat + IO_DIM, 0.0f);
+    float grad_feat[HEAD_DIM];
+    std::fill(grad_feat, grad_feat + HEAD_DIM, 0.0f);
     const float* f = feat_.data();
     for (size_t v = 0; v < vocab_size_; ++v) {
         const float g = probs_[v] - (v == target ? 1.0f : 0.0f);
         g_head_b_[v] += g;
-        float* gw = &g_head_w_[v * IO_DIM];
-        const float* w = &head_w_[v * IO_DIM];
-        for (size_t k = 0; k < IO_DIM; ++k) {
+        float* gw = &g_head_w_[v * HEAD_DIM];
+        const float* w = &head_w_[v * HEAD_DIM];
+        for (size_t k = 0; k < HEAD_DIM; ++k) {
             gw[k] += g * f[k];
             grad_feat[k] += g * w[k];
         }
     }
 
-    backward(grad_feat, input_token);
+    // Skip-связь: градиент второй половины признаков идёт прямо в эмбеддинг
+    // входного токена (без прохода через сеть).
+    if (use_skip_) {
+        const size_t tok = (input_token < 0 || static_cast<size_t>(input_token) >= vocab_size_)
+                               ? 0 : static_cast<size_t>(input_token);
+        float* ge = &g_emb_[tok * IO_DIM];
+        for (size_t k = 0; k < IO_DIM; ++k) ge[k] += grad_feat[IO_DIM + k];
+    }
+
+    // Через саму сеть идёт градиент по её выходу (первые IO_DIM признаков).
+    if (backward_every_ <= 1 || (bw_counter_++ % backward_every_) == 0) {
+        backward(grad_feat, input_token);
+    }
     ++pending_tokens_;
     return result;
 }
@@ -479,15 +485,14 @@ void SparseDynamicNetwork::backward(const float* grad_feat, int32_t input_token)
             uint32_t k_limit = std::min(k_end, k_begin + MAX_FANIN_PER_NODE);
 
             for (uint32_t k = k_begin; k < k_limit; ++k) {
-                uint32_t conn = prev.reverse_conn_idx[k];
-                uint32_t src = prev.conn_source[conn];
+                const uint32_t src = prev.rev_src[k];
                 const float* src_out = &prev.state_buffer_b[src * STATE_DIM];
 
                 float dW_conn = 0.0f;
                 for (size_t d = 0; d < STATE_DIM; ++d) dW_conn += g_input[d] * src_out[d];
-                prev.grad_w[conn] += clip(dW_conn, GRAD_CLIP);
+                prev.grad_w[k] += clip(dW_conn, GRAD_CLIP);
 
-                const float w = prev.weights[conn];
+                const float w = prev.rev_w[k];
                 if (!prev.touched_flag[src]) {
                     prev.touched_flag[src] = 1;
                     prev.touched.push_back(src);
@@ -538,7 +543,7 @@ void SparseDynamicNetwork::optimizer_step(float learning_rate, float weight_deca
     adamw_update(head_b_.data(), g_head_b_.data(), m_head_b_.data(), v_head_b_.data(), head_b_.size(),
                  learning_rate, 0.0f, inv_b, bc1, bc2);   // bias — без weight decay
     for (auto& g : groups_) {
-        adamw_update(g.weights.data(), g.grad_w.data(), g.m_w.data(), g.v_w.data(), g.weights.size(),
+        adamw_update(g.rev_w.data(), g.grad_w.data(), g.m_w.data(), g.v_w.data(), g.rev_w.size(),
                      learning_rate, weight_decay, inv_b, bc1, bc2);
         adamw_update(g.rotation_theta.data(), g.grad_theta.data(), g.m_theta.data(), g.v_theta.data(), 6,
                      learning_rate, 0.0f, inv_b, bc1, bc2); // углы — без weight decay
@@ -565,8 +570,14 @@ void SparseDynamicNetwork::zero_grad() {
 // =============================================================================
 namespace {
 constexpr uint32_t WEIGHTS_MAGIC = 0x53444554; // "SDET"
-// v3 = v2 + позиция внутри эпохи (resume_token). v2-файлы по-прежнему читаются.
-constexpr uint32_t WEIGHTS_VERSION = 3;
+// v3 = v2 + позиция внутри эпохи (resume_token).
+// v4 = v3 + число кругов "размышления" (think_steps) и строка выходной проекции
+//      шириной HEAD_DIM (skip-связь). Файлы v2/v3 по-прежнему читаются:
+//      skip-часть проекции тогда нулевая, think_steps = 1.
+// Веса sparse-связей в файле ВСЕГДА лежат в порядке по источнику (как в v2),
+// независимо от внутреннего порядка по получателю — поэтому старые чекпоинты
+// остаются совместимыми.
+constexpr uint32_t WEIGHTS_VERSION = 4;
 constexpr uint32_t WEIGHTS_VERSION_MIN = 2;
 
 template <typename T>
@@ -602,6 +613,7 @@ bool SparseDynamicNetwork::save_weights(const std::filesystem::path& path) const
     write_raw(ofs, &completed_epochs_, 1);
     const uint64_t resume = resume_token_;
     write_raw(ofs, &resume, 1);
+    write_raw(ofs, &think_steps_, 1);
 
     write_raw(ofs, emb_.data(), emb_.size());
     write_raw(ofs, head_w_.data(), head_w_.size());
@@ -609,9 +621,12 @@ bool SparseDynamicNetwork::save_weights(const std::filesystem::path& path) const
 
     for (const auto& group : groups_) {
         write_raw(ofs, group.rotation_theta.data(), group.rotation_theta.size());
-        const uint32_t weights_size = static_cast<uint32_t>(group.weights.size());
+        // Внутри — порядок по получателю; в файл пишем по источнику.
+        std::vector<float> w_src(group.rev_w.size());
+        for (size_t k = 0; k < w_src.size(); ++k) w_src[group.reverse_conn_idx[k]] = group.rev_w[k];
+        const uint32_t weights_size = static_cast<uint32_t>(w_src.size());
         write_raw(ofs, &weights_size, 1);
-        write_raw(ofs, group.weights.data(), group.weights.size());
+        write_raw(ofs, w_src.data(), w_src.size());
     }
 
     if (!ofs) {
@@ -646,12 +661,24 @@ bool SparseDynamicNetwork::load_weights(const std::filesystem::path& path) {
     if (!read_raw(ifs, &epochs, 1)) return false;
     uint64_t resume = 0;
     if (version >= 3 && !read_raw(ifs, &resume, 1)) return false;
+    uint32_t think = 1;
+    if (version >= 4 && !read_raw(ifs, &think, 1)) return false;
 
     // Читаем во временные буферы, чтобы битый файл не оставил сеть
     // наполовину перезаписанной.
-    std::vector<float> emb(emb_.size()), head_w(head_w_.size()), head_b(head_b_.size());
+    std::vector<float> emb(emb_.size()), head_w(head_w_.size(), 0.0f), head_b(head_b_.size());
     if (!read_raw(ifs, emb.data(), emb.size())) return false;
-    if (!read_raw(ifs, head_w.data(), head_w.size())) return false;
+    if (version >= 4) {
+        if (!read_raw(ifs, head_w.data(), head_w.size())) return false;
+    } else {
+        // v2/v3: строки проекции шириной IO_DIM; skip-половина остаётся нулевой.
+        std::vector<float> old_rows(vocab_size_ * IO_DIM);
+        if (!read_raw(ifs, old_rows.data(), old_rows.size())) return false;
+        for (size_t v = 0; v < vocab_size_; ++v) {
+            std::copy(old_rows.begin() + v * IO_DIM, old_rows.begin() + (v + 1) * IO_DIM,
+                      head_w.begin() + v * HEAD_DIM);
+        }
+    }
     if (!read_raw(ifs, head_b.data(), head_b.size())) return false;
 
     std::vector<std::array<float, 6>> thetas(groups_.size());
@@ -662,20 +689,24 @@ bool SparseDynamicNetwork::load_weights(const std::filesystem::path& path) {
         if (!read_raw(ifs, &weights_size, 1)) return false;
         // Защита от несовместимого файла: размер обязан совпасть с числом
         // связей группы (структура связей фиксирована конструктором).
-        const size_t expected = groups_[gi].row_ptr.empty() ? 0 : groups_[gi].row_ptr.back();
+        const size_t expected = groups_[gi].rev_w.size();
         if (weights_size != expected) return false;
+        std::vector<float> w_src(weights_size);
+        if (!read_raw(ifs, w_src.data(), w_src.size())) return false;
+        // Из порядка по источнику (файл) в порядок по получателю (память).
         weights[gi].resize(weights_size);
-        if (!read_raw(ifs, weights[gi].data(), weights[gi].size())) return false;
+        for (size_t k = 0; k < weights_size; ++k) weights[gi][k] = w_src[groups_[gi].reverse_conn_idx[k]];
     }
 
     completed_epochs_ = epochs;
     resume_token_ = resume;
+    think_steps_ = think < 1 ? 1 : think;
     emb_ = std::move(emb);
     head_w_ = std::move(head_w);
     head_b_ = std::move(head_b);
     for (size_t gi = 0; gi < groups_.size(); ++gi) {
         groups_[gi].rotation_theta = thetas[gi];
-        groups_[gi].weights = std::move(weights[gi]);
+        groups_[gi].rev_w = std::move(weights[gi]);
     }
     // Моменты AdamW не сохраняются (файл был бы в 3 раза больше) — после
     // resume они разгоняются заново; Trainer делает warmup learning rate.
