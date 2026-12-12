@@ -1,6 +1,7 @@
 #include "bpe_tokenizer.hpp"
 #include "sparse_dynamic_nn.hpp"
 #include "training.hpp"
+#include "dataset_loader.hpp"
 #include <iostream>
 #include <fstream>
 #include <sstream>
@@ -32,6 +33,17 @@ int main() {
     buffer << file.rdbuf();
     std::string text_data = buffer.str();
     std::cout << "Загружено символов: " << text_data.size() << std::endl;
+
+    // Берём из JSON только текст (без скобок, названий полей и экранирования).
+    {
+        sdetai::DatasetReport rep;
+        text_data = sdetai::extract_training_text(text_data, rep);
+        std::cout << "Формат данных: " << rep.format << " | записей: " << rep.records << " | поля с текстом: ";
+        if (rep.fields.empty()) std::cout << "(не используются)";
+        for (size_t i = 0; i < rep.fields.size(); ++i) std::cout << (i ? ", " : "") << rep.fields[i];
+        std::cout << "\nСимволов после очистки: " << rep.text_chars << " (из " << rep.raw_chars << ")"
+                  << "\nНачало текста для обучения:\n----\n" << rep.sample << "\n----" << std::endl;
+    }
 
     std::filesystem::create_directories("data");
 
@@ -83,9 +95,14 @@ int main() {
                   << "% (словарь " << tokenizer.size() << " токенов)" << std::endl;
     }
 
-    if (tokens.size() > 500000) {
-        tokens.resize(500000);
-        std::cout << "Для стабильности обучения взяты первые 500000 токенов." << std::endl;
+    size_t max_tokens = 500000; // SDETAI_MAX_TOKENS переопределяет
+    if (const char* v = std::getenv("SDETAI_MAX_TOKENS")) {
+        const long long n = std::atoll(v);
+        if (n > 0) max_tokens = static_cast<size_t>(n);
+    }
+    if (tokens.size() > max_tokens) {
+        tokens.resize(max_tokens);
+        std::cout << "Для стабильности обучения взяты первые " << max_tokens << " токенов." << std::endl;
     }
 
     // 4. Сеть: подгружаем чекпоинт прошлого запуска, если он есть.
@@ -161,4 +178,3 @@ int main() {
               << net.completed_epochs() << " ===" << std::endl;
     return 0;
 }
- 
